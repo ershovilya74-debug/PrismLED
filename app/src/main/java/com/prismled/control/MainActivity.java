@@ -15,85 +15,133 @@ import android.widget.*;
 import java.util.*;
 
 public class MainActivity extends Activity {
-    private final Handler h=new Handler(Looper.getMainLooper());
-    private BluetoothAdapter adapter; private BluetoothGatt gatt; private BluetoothGattCharacteristic out;
-    private BluetoothLeScanner scanner; private boolean scanning, busy, on=true, foreground; private int writeType, writePreference=0, sent=0; private Spinner orderSpinner; private int order=0; private boolean reversed=false,calibrating=false; private byte[] lastColor,latestBrightness; private int lastLevel=-1; private TextView diagnostic; private String deviceName="", lastPacket="", details=""; private final ArrayList<BluetoothGattCharacteristic> writable=new ArrayList<>();
-    private final LinkedHashMap<String,BluetoothDevice> found=new LinkedHashMap<>();
-    private final ArrayDeque<byte[]> commands=new ArrayDeque<>(); private byte[] latest; private int last=-1;
-    private SeekBar hueBar,satBar; private TextView status, preview, modeText, audioText; private LinearLayout root, devices; private Button power;
-    private int hue=265,saturation=100,brightness=75,speed=45,sensitivity=65,mode=0,variant=0,nativeEffect=0,nativeMic=0; private boolean forward=true,preferBrightness=false; private int sentNativeLevel=-1;
-    private long start=0; private volatile int audioGeneration; private volatile double volume,bass,beat; private AudioRecord recorder;
-    private static final int BG=0xff10121a, PANEL=0xff212535, MUTED=0xffb0b9ce, ACCENT=0xffa99aff;
-    private int dp(float n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
-    private GradientDrawable bg(int c,int radius){GradientDrawable d=new GradientDrawable();d.setColor(c);d.setCornerRadius(dp(radius));return d;}
-    private TextView text(String s,int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);return t;}
-    private LinearLayout col(){LinearLayout l=new LinearLayout(this);l.setOrientation(1);return l;}
-    private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(0);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
-    private void section(String s){TextView t=text(s,19,Color.WHITE);t.setTypeface(null,Typeface.BOLD);t.setPadding(0,dp(20),0,dp(8));root.addView(t);}
-    private Button button(String s,Runnable action){Button b=new Button(this);b.setAllCaps(false);b.setText(s);b.setTextColor(Color.WHITE);b.setTextSize(15);b.setBackground(bg(PANEL,12));b.setOnClickListener(v->action.run());return b;}
-    private void add(LinearLayout l,View v){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(8);l.addView(v,p);}
-    private void pair(LinearLayout l,Button a,Button b){LinearLayout r=row();LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(50),1);p.rightMargin=dp(5);r.addView(a,p);r.addView(b,new LinearLayout.LayoutParams(0,dp(50),1));add(l,r);}
-    interface Change{void set(int n);}
-    private SeekBar slider(String name,int max,int value,Change f){TextView label=text(name+"  ·  "+value,14,MUTED);add(root,label);SeekBar s=new SeekBar(this);s.setMax(max);s.setProgress(value);s.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));s.setThumbTintList(android.content.res.ColorStateList.valueOf(ACCENT));s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int n,boolean user){label.setText(name+"  ·  "+n);if(user)f.set(n);} public void onStartTrackingTouch(SeekBar b){} public void onStopTrackingTouch(SeekBar b){}});add(root,s);return s;}
-    @Override public void onCreate(Bundle saved){super.onCreate(saved);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);BluetoothManager m=(BluetoothManager)getSystemService(BLUETOOTH_SERVICE);adapter=m==null?null:m.getAdapter();
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);root=col();root.setPadding(dp(20),dp(20),dp(20),dp(28));scroll.addView(root);setContentView(scroll);
-        if(Build.VERSION.SDK_INT>=35)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets a=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(20)+a.left,dp(20)+a.top,dp(20)+a.right,dp(28)+a.bottom);return i;});
-        TextView title=text("PRISM / LED",32,Color.WHITE);title.setTypeface(null,Typeface.BOLD);add(root,title);add(root,text("MR Star / GATT--DEMO  •  v0.5",14,MUTED));
-        status=text("Не подключено · доступно демо",15,ACCENT);add(root,status);pair(root,button("Найти подсветку",this::requestScan),button("Отключить",()->{stopScan();disconnect("Отключено");}));devices=col();add(root,devices);
-        add(root,text("Протокол MR Star · BC / 55 · FFF0 / FFF3",13,MUTED));
-        order=getPreferences(MODE_PRIVATE).getInt("colorOrder",0);if(order<0||order>=Engine.ORDERS.length)order=0;
-        reversed=getPreferences(MODE_PRIVATE).getBoolean("reversePower",false);
-        orderSpinner=new Spinner(this);orderSpinner.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,Engine.ORDERS));orderSpinner.setSelection(order);
-        add(root,text("Порядок цветовых каналов (сохраняется на телефоне)",13,MUTED));add(root,orderSpinner);
-        orderSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> a){}public void onItemSelected(AdapterView<?> a,View v,int p,long id){order=p;getPreferences(MODE_PRIVATE).edit().putInt("colorOrder",p).apply();resetFrames();refreshDiagnostic();}});
-        add(root,button("Калибровка цветов · 3 шага",this::beginCalibration));
-        CheckBox rev=new CheckBox(this);rev.setText("Инвертировать включение / выключение");rev.setChecked(reversed);rev.setOnCheckedChangeListener((v,checked)->{reversed=checked;getPreferences(MODE_PRIVATE).edit().putBoolean("reversePower",checked).apply();});add(root,rev);
-        Spinner writes=new Spinner(this);writes.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Запись BLE: авто","Запись BLE: с ответом","Запись BLE: без ответа"}));writes.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> a){}public void onItemSelected(AdapterView<?> a,View v,int p,long id){writePreference=p;if(out!=null&&!busy){chooseWriteType();last=-1;}refreshDiagnostic();}});add(root,writes);
-        pair(root,button("Тест: красный",()->testColor(0xff0000)),button("Тест: синий",()->testColor(0x0000ff)));
-        diagnostic=text("Диагностика: нет соединения",12,MUTED);diagnostic.setTextIsSelectable(true);add(root,diagnostic);
-        add(root,button("Копировать диагностику",()->{android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);if(cm!=null)cm.setPrimaryClip(ClipData.newPlainText("Prism LED",diagnostic.getText()));Toast.makeText(this,"Диагностика скопирована",Toast.LENGTH_SHORT).show();}));
-        preview=text("  PREVIEW",14,Color.WHITE);preview.setGravity(Gravity.CENTER);preview.setHeight(dp(105));add(root,preview);power=button("Выключить",()->{on=!on;power.setText(on?"Выключить":"Включить");latest=null;latestBrightness=null;commands.clear();enqueue(Engine.mrPower(on,reversed));resetFrames();if(on)restoreNative();});add(root,power);
-        section("Цвет и яркость");hueBar=slider("Оттенок",360,hue,n->{hue=n;select(0);});satBar=slider("Насыщенность",100,saturation,n->{saturation=n;select(0);});slider("Яркость, %",100,brightness,n->{brightness=n;last=-1;if(on&&(nativeEffect>0||nativeMic>0)){latestBrightness=Engine.mrBrightness(brightness*10);pump();}});
-        LinearLayout sw=row();for(int c:new int[]{Color.RED,0xffff7d00,Color.YELLOW,Color.GREEN,Color.CYAN,Color.BLUE,0xffff00ff,Color.WHITE}){View v=new View(this);v.setContentDescription(String.format("Цвет #%06X",c&0xffffff));v.setBackground(bg(c,10));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(38),1);lp.rightMargin=dp(4);sw.addView(v,lp);v.setOnClickListener(w->{float[] hsv=new float[3];Color.colorToHSV(c,hsv);hue=(int)hsv[0];saturation=(int)(hsv[1]*100);hueBar.setProgress(hue);satBar.setProgress(saturation);select(0);});}add(root,sw);add(root,button("Палитра MR Star · 140 оттенков",this::showPalette));
-        section("Эффекты");modeText=text(Engine.MODES[0],16,ACCENT);add(root,modeText);slider("Скорость, %",100,speed,n->{speed=n;start=SystemClock.elapsedRealtime();if(on&&nativeEffect>0){commands.removeIf(b->b.length>2&&b[1]==8);enqueue(Engine.mrSpeed(n));}});
-        add(root,text("Штатные эффекты MR Star: выполняются контроллером, без постоянной отправки цветов. Доступность зависит от прошивки.",14,MUTED));
-        pair(root,button("Родная радуга",()->selectNative(10)),button("Родной поток",()->selectNative(55)));
-        pair(root,button("Симфония",()->selectNative(2)),button("Автоматический цикл",()->selectNative(1)));
-        add(root,button("Все 117 режимов MR Star",()->{String[] items=new String[Engine.NATIVE.length];for(int i=0;i<items.length;i++)items[i]=(i+1)+" · "+Engine.NATIVE[i];new AlertDialog.Builder(this).setTitle("Эффекты MR Star").setItems(items,(d,i)->selectNative(i+1)).setNegativeButton("Отмена",null).show();}));
-        CheckBox direction=new CheckBox(this);direction.setText("Прямое направление эффекта");direction.setChecked(true);direction.setOnCheckedChangeListener((v,checked)->{forward=checked;if(on&&nativeEffect>0)enqueue(Engine.mrDirection(forward));});add(root,direction);
-        section("Собственные эффекты Prism");
-        pair(root,button("🇷🇺 Флаг · плавно",()->select(15)),button("🇷🇺 Флаг · по очереди",()->select(16)));
-        for(int i=0;i<21;i+=2){final int a=i,b2=i+1;Button x=button(Engine.MODES[a],()->select(a));if(b2<21)pair(root,x,button(Engine.MODES[b2],()->select(b2)));else add(root,x);}
-        // Кнопка редактора своего режима
-        add(root,button("⚙️ Настроить свой режим",this::openCustomEditor));
-        section("Музыка");add(root,text("Родные режимы микрофона контроллера (если поддерживаются)",14,MUTED));pair(root,button("MR Star 1",()->selectNativeMic(1)),button("MR Star 2",()->selectNativeMic(2)));pair(root,button("MR Star 3",()->selectNativeMic(3)),button("MR Star 4",()->selectNativeMic(4)));add(root,text("Реакция на звук через микрофон. Аудио не сохраняется и не отправляется.",14,MUTED));audioText=text("Микрофон выключен",14,MUTED);add(root,audioText);slider("Чувствительность, %",100,sensitivity,n->{sensitivity=n;if(nativeMic>0&&on){commands.removeIf(b->b.length>2&&b[1]==18);enqueue(Engine.mrMicSensitivity(n));}});
-        pair(root,button("Громкость",()->select(21)),button("Бас",()->select(22)));pair(root,button("Спектр цвета",()->select(23)),button("Ритм",()->select(24)));add(root,button("Остановить музыку",()->select(0)));add(root,text("Родные эффекты работают внутри контроллера. Собственные эффекты и музыка телефона работают при открытом приложении. Флаг — чередование всей ленты.",13,MUTED));
-        start=SystemClock.elapsedRealtime(); }
+private final Handler h=new Handler(Looper.getMainLooper());
+private BluetoothAdapter adapter;private BluetoothGatt gatt;private BluetoothGattCharacteristic out;
+private BluetoothLeScanner scanner;private boolean scanning,busy,on=true,foreground;private int writeType,writePreference=0,sent=0;private Spinner orderSpinner;private int order=0;private boolean reversed=false,calibrating=false;private byte[] lastColor,latestBrightness;private int lastLevel=-1;private TextView diagnostic;private String deviceName="",lastPacket="",details="";private final ArrayList<BluetoothGattCharacteristic> writable=new ArrayList<>();
+private final LinkedHashMap<String,BluetoothDevice> found=new LinkedHashMap<>();
+private final ArrayDeque<byte[]> commands=new ArrayDeque<>();private byte[] latest;private int last=-1;
+private SeekBar hueBar,satBar;private TextView status,preview,modeText,audioText;private LinearLayout root,devices;private Button power;
+private int hue=265,saturation=100,brightness=75,speed=45,sensitivity=65,mode=0,variant=0,nativeEffect=0,nativeMic=0;private boolean forward=true,preferBrightness=false;private int sentNativeLevel=-1;
+private long start=0;private volatile int audioGeneration;private volatile double volume,bass,beat;private AudioRecord recorder;
+private static final int BG=0xff10121a,PANEL=0xff212535,MUTED=0xffb0b9ce,ACCENT=0xffa99aff;
+private int dp(float n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
+private GradientDrawable bg(int c,int r){GradientDrawable d=new GradientDrawable();d.setColor(c);d.setCornerRadius(dp(r));return d;}
+private TextView text(String s,int z,int c){TextView t=new TextView(this);t.setText(s);t.setTextSize(z);t.setTextColor(c);return t;}
+private LinearLayout col(){LinearLayout l=new LinearLayout(this);l.setOrientation(1);return l;}
+private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(0);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
+private void section(String s){TextView t=text(s,19,Color.WHITE);t.setTypeface(null,Typeface.BOLD);t.setPadding(0,dp(20),0,dp(8));root.addView(t);}
+private Button button(String s,Runnable a){Button b=new Button(this);b.setAllCaps(false);b.setText(s);b.setTextColor(Color.WHITE);b.setTextSize(15);b.setBackground(bg(PANEL,12));b.setOnClickListener(v->a.run());return b;}
+private void add(LinearLayout l,View v){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(8);l.addView(v,p);}
+private void pair(LinearLayout l,Button a,Button b){LinearLayout r=row();LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(50),1);p.rightMargin=dp(5);r.addView(a,p);r.addView(b,new LinearLayout.LayoutParams(0,dp(50),1));add(l,r);}
+interface Change{void set(int n);}
+private SeekBar slider(String n,int max,int val,Change f){TextView label=text(n+"  ·  "+val,14,MUTED);add(root,label);SeekBar s=new SeekBar(this);s.setMax(max);s.setProgress(val);s.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));s.setThumbTintList(android.content.res.ColorStateList.valueOf(ACCENT));s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int x,boolean u){label.setText(n+"  ·  "+x);if(u)f.set(x);}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});add(root,s);return s;}
+@Override public void onCreate(Bundle saved){super.onCreate(saved);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);BluetoothManager m=(BluetoothManager)getSystemService(BLUETOOTH_SERVICE);adapter=m==null?null:m.getAdapter();
+ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);root=col();root.setPadding(dp(20),dp(20),dp(20),dp(28));scroll.addView(root);setContentView(scroll);
+if(Build.VERSION.SDK_INT>=35)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets a=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(20)+a.left,dp(20)+a.top,dp(20)+a.right,dp(28)+a.bottom);return i;});
+TextView title=text("PRISM / LED",32,Color.WHITE);title.setTypeface(null,Typeface.BOLD);add(root,title);add(root,text("MR Star / GATT--DEMO  •  v0.5",14,MUTED));
+status=text("Не подключено · доступно демо",15,ACCENT);add(root,status);pair(root,button("Найти подсветку",this::requestScan),button("Отключить",()->{stopScan();disconnect("Отключено");}));devices=col();add(root,devices);
+add(root,text("Протокол MR Star · BC / 55 · FFF0 / FFF3",13,MUTED));
+order=getPreferences(MODE_PRIVATE).getInt("colorOrder",0);if(order<0||order>=Engine.ORDERS.length)order=0;
+reversed=getPreferences(MODE_PRIVATE).getBoolean("reversePower",false);
+orderSpinner=new Spinner(this);orderSpinner.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,Engine.ORDERS));orderSpinner.setSelection(order);
+add(root,text("Порядок цветовых каналов (сохраняется на телефоне)",13,MUTED));add(root,orderSpinner);
+orderSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> a){}public void onItemSelected(AdapterView<?> a,View v,int p,long id){order=p;getPreferences(MODE_PRIVATE).edit().putInt("colorOrder",p).apply();resetFrames();refreshDiagnostic();}});
+add(root,button("Калибровка цветов · 3 шага",this::beginCalibration));
+CheckBox rev=new CheckBox(this);rev.setText("Инвертировать включение / выключение");rev.setChecked(reversed);rev.setOnCheckedChangeListener((v,c)->{reversed=c;getPreferences(MODE_PRIVATE).edit().putBoolean("reversePower",c).apply();});add(root,rev);
+Spinner writes=new Spinner(this);writes.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Запись BLE: авто","Запись BLE: с ответом","Запись BLE: без ответа"}));writes.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> a){}public void onItemSelected(AdapterView<?> a,View v,int p,long id){writePreference=p;if(out!=null&&!busy){chooseWriteType();last=-1;}refreshDiagnostic();}});add(root,writes);
+pair(root,button("Тест: красный",()->testColor(0xff0000)),button("Тест: синий",()->testColor(0x0000ff)));
+diagnostic=text("Диагностика: нет соединения",12,MUTED);diagnostic.setTextIsSelectable(true);add(root,diagnostic);
+add(root,button("Копировать диагностику",()->{android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);if(cm!=null)cm.setPrimaryClip(ClipData.newPlainText("Prism LED",diagnostic.getText()));Toast.makeText(this,"Диагностика скопирована",Toast.LENGTH_SHORT).show();}));
+preview=text("  PREVIEW",14,Color.WHITE);preview.setGravity(Gravity.CENTER);preview.setHeight(dp(105));add(root,preview);power=button("Выключить",()->{on=!on;power.setText(on?"Выключить":"Включить");latest=null;latestBrightness=null;commands.clear();enqueue(Engine.mrPower(on,reversed));resetFrames();if(on)restoreNative();});add(root,power);
+section("Цвет и яркость");hueBar=slider("Оттенок",360,hue,n->{hue=n;select(0);});satBar=slider("Насыщенность",100,saturation,n->{saturation=n;select(0);});slider("Яркость, %",100,brightness,n->{brightness=n;last=-1;if(on&&(nativeEffect>0||nativeMic>0)){latestBrightness=Engine.mrBrightness(brightness*10);pump();}});
+LinearLayout sw=row();for(int c:new int[]{Color.RED,0xffff7d00,Color.YELLOW,Color.GREEN,Color.CYAN,Color.BLUE,0xffff00ff,Color.WHITE}){View v=new View(this);v.setContentDescription(String.format("Цвет #%06X",c&0xffffff));v.setBackground(bg(c,10));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(38),1);lp.rightMargin=dp(4);sw.addView(v,lp);v.setOnClickListener(w->{float[] hsv=new float[3];Color.colorToHSV(c,hsv);hue=(int)hsv[0];saturation=(int)(hsv[1]*100);hueBar.setProgress(hue);satBar.setProgress(saturation);select(0);});}add(root,sw);add(root,button("Палитра MR Star · 140 оттенков",this::showPalette));
+section("Эффекты");modeText=text(Engine.MODES[0],16,ACCENT);add(root,modeText);slider("Скорость, %",100,speed,n->{speed=n;start=SystemClock.elapsedRealtime();if(on&&nativeEffect>0){commands.removeIf(b->b.length>2&&b[1]==8);enqueue(Engine.mrSpeed(n));}});
+add(root,text("Штатные эффекты MR Star: выполняются контроллером, без постоянной отправки цветов. Доступность зависит от прошивки.",14,MUTED));
+pair(root,button("Родная радуга",()->selectNative(10)),button("Родной поток",()->selectNative(55)));
+pair(root,button("Симфония",()->selectNative(2)),button("Автоматический цикл",()->selectNative(1)));
+add(root,button("Все 117 режимов MR Star",()->{String[] items=new String[Engine.NATIVE.length];for(int i=0;i<items.length;i++)items[i]=(i+1)+" · "+Engine.NATIVE[i];new AlertDialog.Builder(this).setTitle("Эффекты MR Star").setItems(items,(d,i)->selectNative(i+1)).setNegativeButton("Отмена",null).show();}));
+CheckBox direction=new CheckBox(this);direction.setText("Прямое направление эффекта");direction.setChecked(true);direction.setOnCheckedChangeListener((v,c)->{forward=c;if(on&&nativeEffect>0)enqueue(Engine.mrDirection(forward));});add(root,direction);
+section("Собственные эффекты Prism");
+pair(root,button("🇷🇺 Флаг · плавно",()->select(15)),button("🇷🇺 Флаг · по очереди",()->select(16)));
+for(int i=0;i<21;i+=2){final int a=i,b2=i+1;Button x=button(Engine.MODES[a],()->select(a));if(b2<21)pair(root,x,button(Engine.MODES[b2],()->select(b2)));else add(root,x);}
+add(root,button("⚙️ Настроить свой режим",this::openCustomEditor));
+section("Музыка");add(root,text("Родные режимы микрофона контроллера (если поддерживаются)",14,MUTED));pair(root,button("MR Star 1",()->selectNativeMic(1)),button("MR Star 2",()->selectNativeMic(2)));pair(root,button("MR Star 3",()->selectNativeMic(3)),button("MR Star 4",()->selectNativeMic(4)));add(root,text("Реакция на звук через микрофон. Аудио не сохраняется и не отправляется.",14,MUTED));audioText=text("Микрофон выключен",14,MUTED);add(root,audioText);slider("Чувствительность, %",100,sensitivity,n->{sensitivity=n;if(nativeMic>0&&on){commands.removeIf(b->b.length>2&&b[1]==18);enqueue(Engine.mrMicSensitivity(n));}});
+pair(root,button("Громкость",()->select(21)),button("Бас",()->select(22)));pair(root,button("Спектр цвета",()->select(23)),button("Ритм",()->select(24)));add(root,button("Остановить музыку",()->select(0)));add(root,text("Родные эффекты работают внутри контроллера. Собственные эффекты и музыка телефона работают при открытом приложении. Флаг — чередование всей ленты.",13,MUTED));
+start=SystemClock.elapsedRealtime();}
 
-    // Редактор пользовательского режима
-    private void openCustomEditor() {
-        ScrollView sc = new ScrollView(this);
-        LinearLayout layout = col();
-        layout.setPadding(dp(16), dp(16), dp(16), dp(16));
+private void openCustomEditor(){
+final AlertDialog[] holder=new AlertDialog[1];
+ScrollView sc=new ScrollView(this);LinearLayout layout=col();layout.setPadding(dp(16),dp(16),dp(16),dp(16));
+for(int i=0;i<Engine.CUSTOM_COLORS.length;i++){
+final int idx=i;
+View box=new View(this);box.setBackground(bg(0xff000000|Engine.CUSTOM_COLORS[i],8));
+LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(56));lp.bottomMargin=dp(10);layout.addView(box,lp);
+box.setOnClickListener(v->showPaletteForCustom(idx,()->{if(holder[0]!=null)holder[0].dismiss();openCustomEditor();}));
+layout.addView(text("Цвет "+(i+1),14,MUTED));
+}
+add(layout,button("Сохранить и применить",()->{select(25);Toast.makeText(this,"Режим применён",Toast.LENGTH_SHORT).show();if(holder[0]!=null)holder[0].dismiss();}));
+sc.addView(layout);
+holder[0]=new AlertDialog.Builder(this).setTitle("Редактор своего режима").setView(sc).setNegativeButton("Закрыть",null).show();
+}
 
-        for (int i = 0; i < Engine.CUSTOM_COLORS.length; i++) {
-            final int idx = i;
-            View colorBox = new View(this);
-            colorBox.setBackground(bg(0xff000000 | Engine.CUSTOM_COLORS[i], 8));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(60));
-            lp.bottomMargin = dp(12);
-            layout.addView(colorBox, lp);
-            colorBox.setOnClickListener(v -> showPaletteForCustom(idx, this::openCustomEditor));
-            TextView label = text("Цвет " + (i + 1), 14, MUTED);
-            layout.addView(label);
-        }
-        add(layout, button("Сохранить и применить", () -> {
-            select(25);
-            Toast.makeText(this, "Режим применён", Toast.LENGTH_SHORT).show();
-        }));
+private void showPaletteForCustom(int index,Runnable onDone){
+ScrollView sc=new ScrollView(this);LinearLayout grid=col();grid.setPadding(dp(8),dp(8),dp(8),dp(8));sc.addView(grid);
+AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Выбери цвет").setView(sc).setNegativeButton("Отмена",null).create();
+for(int i=0;i<Engine.MR_PALETTE.length;i+=7){
+LinearLayout r=row();
+for(int j=i;j<Math.min(i+7,Engine.MR_PALETTE.length);j++){
+final int c=Engine.MR_PALETTE[j];
+View v=new View(this);v.setBackground(bg(0xff000000|c,5));
+LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(36),1);lp.setMargins(dp(2),dp(2),dp(2),dp(2));r.addView(v,lp);
+v.setOnClickListener(w->{Engine.CUSTOM_COLORS[index]=c;dialog.dismiss();onDone.run();});
+}
+grid.addView(r);
+}
+dialog.show();
+}
 
-        sc.addView(layout);
-        new AlertDialog.Builder(this).setTitle("Редактор своего режима").setView(sc).setNegativeButton("Закрыть", null).show();
-    }
-
-    private void showPaletteForCustom(int index, Runnable onDone)
+private void showPalette(){ScrollView sc=new ScrollView(this);LinearLayout grid=col();grid.setPadding(dp(8),dp(private void showPalette(){ScrollView sc=new ScrollView(this);LinearLayout grid=col();grid.setPadding(dp(8),dp(8),dp(8),dp(8));sc.addView(grid);AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Оригинальная палитра MR Star").setView(sc).setNegativeButton("Закрыть",null).create();for(int i=0;i<Engine.MR_PALETTE.length;i+=7){LinearLayout r=row();for(int j=i;j<Math.min(i+7,Engine.MR_PALETTE.length);j++){final int c=Engine.MR_PALETTE[j];View v=new View(this);v.setBackground(bg(0xff000000|c,5));v.setContentDescription(String.format(Locale.ROOT,"#%06X",c));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(36),1);lp.setMargins(dp(2),dp(2),dp(2),dp(2));r.addView(v,lp);v.setOnClickListener(w->{float[] hsv=new float[3];Color.colorToHSV(0xff000000|c,hsv);hue=Math.round(hsv[0])%360;saturation=Math.round(hsv[1]*100);hueBar.setProgress(hue);satBar.setProgress(saturation);select(0);dialog.dismiss();});}grid.addView(r);}dialog.show();}
+private int base(){return Color.HSVToColor(new float[]{hue%360,saturation/100f,1})&0xffffff;}
+private void select(int n){if(nativeEffect>0||nativeMic>0){latest=null;latestBrightness=null;commands.clear();if(nativeMic>0)enqueue(Engine.mrMic(false));nativeEffect=0;nativeMic=0;resetFrames();}mode=n;start=SystemClock.elapsedRealtime();last=-1;modeText.setText(Engine.MODES[n]);if(n>=21&&n<=24){if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},2);}else if(foreground)startAudio();}else stopAudio();}
+private void selectNative(int n){stopAudio();nativeEffect=n;int wasMic=nativeMic;nativeMic=0;latest=null;latestBrightness=null;commands.clear();resetFrames();modeText.setText("MR Star · "+n+" · "+Engine.NATIVE[n-1]);if(on&&out!=null){if(wasMic>0)enqueue(Engine.mrMic(false));enqueue(Engine.mrEffect(n));enqueue(Engine.mrSpeed(speed));enqueue(Engine.mrDirection(forward));enqueue(Engine.mrBrightness(brightness*10));}}
+private void selectNativeMic(int n){stopAudio();nativeMic=n;nativeEffect=0;latest=null;latestBrightness=null;commands.clear();resetFrames();modeText.setText("MR Star · микрофон "+n);if(on&&out!=null){enqueue(Engine.mrMic(true));enqueue(Engine.mrMicMode(n));enqueue(Engine.mrMicSensitivity(sensitivity));enqueue(Engine.mrBrightness(brightness*10));}}
+private void restoreNative(){if(!on||out==null)return;if(nativeEffect>0){enqueue(Engine.mrEffect(nativeEffect));enqueue(Engine.mrSpeed(speed));enqueue(Engine.mrDirection(forward));enqueue(Engine.mrBrightness(brightness*10));}else if(nativeMic>0){enqueue(Engine.mrMic(true));enqueue(Engine.mrMicMode(nativeMic));enqueue(Engine.mrMicSensitivity(sensitivity));enqueue(Engine.mrBrightness(brightness*10));}}
+private final Runnable tick=new Runnable(){public void run(){if(!foreground)return;if(nativeEffect>0||nativeMic>0){preview.setBackground(bg(PANEL,16));preview.setText("Штатный режим контроллера");preview.setTextColor(Color.WHITE);pump();h.postDelayed(this,200);return;}preview.setText("PREVIEW");double t=(SystemClock.elapsedRealtime()-start)/1000.0*(.12+speed*.014);double gain=.8+sensitivity*.042;int rgb=on?Engine.scale(Engine.effect(mode,base(),t,Engine.clamp(volume*gain),Engine.clamp(bass*gain),Engine.clamp(beat)),brightness/100.0):0;preview.setBackground(bg(0xff000000|rgb,16));preview.setTextColor((((rgb>>16&255)*299+(rgb>>8&255)*587+(rgb&255)*114)/1000)>145?Color.BLACK:Color.WHITE);if(on&&out!=null&&!calibrating){byte[] frame=Engine.mrColor(rgb,order);int level=Engine.mrLevel(rgb);if(!Arrays.equals(frame,lastColor)){lastColor=frame;latest=frame;}if(level!=lastLevel){lastLevel=level;latestBrightness=Engine.mrBrightness(level);}pump();}if(mode>=21&&mode<=24&&recorder!=null)audioText.setText("Микрофон активен · "+Math.round(volume*100)+" %");h.postDelayed(this,150);}};
+private String[] blePermissions(){return Build.VERSION.SDK_INT>=31?new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT}:new String[]{Manifest.permission.ACCESS_FINE_LOCATION};}
+private boolean bleAllowed(){for(String p:blePermissions())if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
+private void requestScan(){if(!bleAllowed()){requestPermissions(blePermissions(),1);return;}if(adapter==null){status.setText("Bluetooth недоступен");return;}if(!adapter.isEnabled()){try{startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),3);}catch(Exception e){status.setText("Включи Bluetooth в настройках");}return;}scan();}
+@Override public void onRequestPermissionsResult(int r,String[] p,int[] v){super.onRequestPermissionsResult(r,p,v);if(r==1){if(bleAllowed())requestScan();else status.setText("Разреши доступ к Bluetooth / геопозиции");}if(r==2){if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){if(mode>=21&&mode<=24&&foreground)startAudio();}else select(0);}}
+@Override protected void onActivityResult(int r,int c,Intent d){super.onActivityResult(r,c,d);if(r==3&&c==RESULT_OK)requestScan();}
+private final Runnable scanTimeout=()->{stopScan();if(out==null)status.setText(found.isEmpty()?"GATT--DEMO не найден. Принудительно останови MR Star и повтори.":"Выбери контроллер из списка");refreshDiagnostic();};
+private void scan(){stopScan();found.clear();devices.removeAllViews();try{scanner=adapter.getBluetoothLeScanner();if(scanner==null){status.setText("Сканер Bluetooth недоступен");return;}scanning=true;status.setText("Поиск устройств…");scanner.startScan(Collections.emptyList(),new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setReportDelay(0).build(),scanCallback);h.postDelayed(scanTimeout,22000);}catch(Exception e){scanning=false;status.setText("Ошибка поиска: "+e.getMessage());}}
+private void stopScan(){h.removeCallbacks(scanTimeout);if(scanning&&scanner!=null)try{scanner.stopScan(scanCallback);}catch(Exception ignored){}scanning=false;}
+private final ScanCallback scanCallback=new ScanCallback(){@Override public void onScanResult(int type,ScanResult r){h.post(()->{if(!scanning)return;BluetoothDevice d=r.getDevice();if(found.containsKey(d.getAddress()))return;String name=r.getScanRecord()==null?null:r.getScanRecord().getDeviceName();try{if(name==null)name=d.getName();}catch(Exception ignored){}if(name==null||!name.trim().equalsIgnoreCase("GATT--DEMO"))return;found.put(d.getAddress(),d);Button item=button(name+"  ·  "+d.getAddress()+"  ·  "+r.getRssi()+" dBm",()->new AlertDialog.Builder(MainActivity.this).setTitle("Подключить свою ленту?").setMessage("Сверь адрес с MR Star: "+d.getAddress()).setPositiveButton("Это моя лента",(dialog,w)->connect(d)).setNegativeButton("Отмена",null).show());add(devices,item);});}@Override public void onScanFailed(int err){h.post(()->{stopScan();status.setText("Ошибка BLE: "+err);});}};
+private void connect(BluetoothDevice d){stopScan();disconnect("Подключение…");sent=0;lastPacket="";details="";deviceName="";try{deviceName=d.getName()==null?"Без имени":d.getName();}catch(Exception ignored){}refreshDiagnostic();try{gatt=d.connectGatt(this,false,callback,BluetoothDevice.TRANSPORT_LE);if(gatt==null)status.setText("Не удалось открыть соединение");else h.postDelayed(connectTimeout,15000);}catch(Exception e){status.setText("Ошибка подключения: "+e.getMessage());}}
+private final Runnable connectTimeout=()->{if(out==null)disconnect("Тайм-аут соединения");};
+private void disconnect(String message){h.removeCallbacks(connectTimeout);h.removeCallbacks(writeTimeout);out=null;latest=null;latestBrightness=null;commands.clear();busy=false;calibrating=false;resetFrames();BluetoothGatt old=gatt;gatt=null;if(old!=null){try{old.disconnect();old.close();}catch(Exception ignored){}}status.setText(message);refreshDiagnostic();}
+private UUID uuid(String s){return UUID.fromString("0000"+s+"-0000-1000-8000-00805f9b34fb");}
+private BluetoothGattCharacteristic find(BluetoothGatt g){
+writable.clear();StringBuilder info=new StringBuilder();for(BluetoothGattService s:g.getServices()){info.append(s.getUuid()).append("\n");for(BluetoothGattCharacteristic c:s.getCharacteristics()){int p=c.getProperties();info.append("  ").append(c.getUuid()).append(" props=").append(p).append("\n");if((p&(BluetoothGattCharacteristic.PROPERTY_WRITE|BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE))!=0)writable.add(c);}}details=info.toString();
+for(BluetoothGattCharacteristic c:writable)if(c.getUuid().equals(uuid("fff3"))&&c.getService().getUuid().equals(uuid("fff0")))return c;
+return null;}
+private void refreshDiagnostic(){if(diagnostic!=null)diagnostic.setText("Prism LED 0.4 • Android "+Build.VERSION.RELEASE+"\n"+(status==null?"":status.getText())+"\nУстройство: "+deviceName+"\nПрофиль: MR Star / "+Engine.ORDERS[order]+" | запись: "+writeType+" | отправлено: "+sent+"\nПакет: "+lastPacket+"\n"+details);}
+private void chooseWriteType(){if(out==null)return;int p=out.getProperties();boolean ack=(p&BluetoothGattCharacteristic.PROPERTY_WRITE)!=0,noack=(p&BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)!=0;writeType=(writePreference==1&&ack||!noack)?BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT:BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;}
+private void testColor(int c){if(out==null){Toast.makeText(this,"Сначала подключи ленту",Toast.LENGTH_SHORT).show();return;}float[] hsv=new float[3];Color.colorToHSV(0xff000000|c,hsv);hue=(int)hsv[0];saturation=100;hueBar.setProgress(hue);satBar.setProgress(100);on=true;power.setText("Выключить");select(0);commands.clear();latest=null;latestBrightness=null;enqueue(Engine.mrPower(true,reversed));resetFrames();refreshDiagnostic();}
+private void resetFrames(){last=-1;lastColor=null;lastLevel=-1;}
+private void beginCalibration(){if(out==null||busy){Toast.makeText(this,"Подключи ленту и повтори",Toast.LENGTH_SHORT).show();return;}select(0);calibrating=true;on=true;power.setText("Выключить");latest=null;latestBrightness=null;commands.clear();enqueue(Engine.mrPower(true,reversed));calibrateStep(0,"");}
+private void calibrateStep(int i,String observed){if(!calibrating||out==null){calibrating=false;resetFrames();return;}if(i==3){int n=Engine.orderFromObservation(observed);calibrating=false;if(n<0){new AlertDialog.Builder(this).setTitle("Калибровка не завершена").setMessage("Три теста должны показывать три разных основных цвета. Настройки не изменены.").setPositiveButton("OK",null).show();}else{order=n;getPreferences(MODE_PRIVATE).edit().putInt("colorOrder",order).apply();orderSpinner.setSelection(order);new AlertDialog.Builder(this).setTitle("Калибровка сохранена").setMessage("Порядок "+Engine.ORDERS[order]+". Проверь красный, зелёный, синий и белый.").setPositiveButton("OK",null).show();}resetFrames();refreshDiagnostic();return;}
+int c=new int[]{0xff0000,0x00ff00,0x0000ff}[i];enqueue(Engine.mrColor(c,0));enqueue(Engine.mrBrightness(500));
+new AlertDialog.Builder(this).setTitle("Калибровка "+(i+1)+"/3").setMessage("Посмотри на физическую ленту и выбери фактический цвет. Не цвет в приложении.").setItems(new String[]{"Красный","Зелёный","Синий","Другой цвет / нет реакции"},(d,j)->{if(j==3){calibrating=false;resetFrames();Toast.makeText(this,"Калибровка отменена; настройки не изменены",Toast.LENGTH_LONG).show();}else calibrateStep(i+1,observed+"RGB".charAt(j));}).setNegativeButton("Отмена",(d,j)->{calibrating=false;resetFrames();}).setOnCancelListener(d->{calibrating=false;resetFrames();}).show();}
+private void activate(BluetoothGattCharacteristic c){out=c;h.removeCallbacks(connectTimeout);chooseWriteType();status.setText("MR Star подключён · FFF3");resetFrames();latest=null;latestBrightness=null;commands.clear();enqueue(Engine.mrPower(on,reversed));restoreNative();refreshDiagnostic();}
+private final BluetoothGattCallback callback=new BluetoothGattCallback(){@Override public void onConnectionStateChange(BluetoothGatt g,int code,int state){h.post(()->{if(g!=gatt)return;if(code==BluetoothGatt.GATT_SUCCESS&&state==BluetoothProfile.STATE_CONNECTED){status.setText("Поиск сервиса RGB…");h.postDelayed(()->{if(g!=gatt)return;try{if(!g.discoverServices())disconnect("Не удалось найти сервисы");}catch(Exception e){disconnect("Ошибка поиска сервисов");}},900);}else disconnect("Соединение закрыто · код "+code);});}
+@Override public void onServicesDiscovered(BluetoothGatt g,int result){h.post(()->{if(g!=gatt)return;if(result!=BluetoothGatt.GATT_SUCCESS){disconnect("Ошибка поиска сервисов: "+result);return;}BluetoothGattCharacteristic c=find(g);h.removeCallbacks(connectTimeout);if(c==null){status.setText("Подключено, но FFF0/FFF3 отсутствует. Управление заблокировано; скопируй диагностику.");refreshDiagnostic();return;}activate(c);});}
+@Override public void onCharacteristicWrite(BluetoothGatt g,BluetoothGattCharacteristic c,int result){h.post(()->{if(g!=gatt||c!=out||!busy)return;if(writeType==BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)return;h.removeCallbacks(writeTimeout);busy=false;if(result!=BluetoothGatt.GATT_SUCCESS){disconnect("Ошибка записи BLE: "+result);return;}h.postDelayed(()->{chooseWriteType();pump();},60);});}};
+private void enqueue(byte[] b){if(out!=null&&b!=null){commands.add(b);pump();}}
+private final Runnable writeTimeout=()->{if(busy)disconnect("Контроллер не подтвердил отправку BLE");};
+@SuppressWarnings("deprecation") private void pump(){if(busy||gatt==null||out==null)return;byte[] b=commands.poll();if(b==null&&latest!=null&&latestBrightness!=null){if(preferBrightness){b=latestBrightness;latestBrightness=null;}else{b=latest;latest=null;}preferBrightness=!preferBrightness;}if(b==null){b=latest;latest=null;}if(b==null){b=latestBrightness;latestBrightness=null;}if(b==null)return;try{busy=true;boolean ok;if(Build.VERSION.SDK_INT>=33)ok=gatt.writeCharacteristic(out,b,writeType)==BluetoothStatusCodes.SUCCESS;else{out.setWriteType(writeType);out.setValue(b);ok=gatt.writeCharacteristic(out);}if(ok){sent++;StringBuilder hex=new StringBuilder();for(byte v:b)hex.append(String.format(java.util.Locale.ROOT,"%02X ",v&255));lastPacket=hex.toString();if(sent<5||sent%10==0)refreshDiagnostic();if(writeType==BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE){BluetoothGatt current=gatt;h.postDelayed(()->{if(current!=gatt)return;busy=false;chooseWriteType();pump();},90);}else h.postDelayed(writeTimeout,2500);}else{busy=false;resetFrames();status.setText("Команда BLE отклонена. Попробуй другой способ записи.");refreshDiagnostic();h.postDelayed(()->{chooseWriteType();pump();},200);}}catch(Exception e){disconnect("Ошибка записи Bluetooth");}}
+private void startAudio(){if(recorder!=null)return;try{int rate=16000;int size=Math.max(4096,AudioRecord.getMinBufferSize(rate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT));AudioRecord r=new AudioRecord(MediaRecorder.AudioSource.MIC,rate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,size);if(r.getState()!=AudioRecord.STATE_INITIALIZED){r.release();audioText.setText("Микрофон недоступен");return;}try{r.startRecording();}catch(Exception e){r.release();throw e;}recorder=r;final int generation=++audioGeneration;audioText.setText("Микрофон активен");new Thread(()->{short[] buffer=new short[1600];double low=0,avg=.012,pulse=0;try{while(audioGeneration==generation){int n=r.read(buffer,0,buffer.length);if(n<=0||audioGeneration!=generation)break;double total=0,lo=0;for(int i=0;i<n;i++){double x=buffer[i]/32768.0;low+=.065*(x-low);total+=x*x;lo+=low*low;}double rms=Math.sqrt(total/n),br=Math.sqrt(lo/n);volume=Engine.clamp(Math.sqrt(rms)*1.4);bass=Engine.clamp(Math.sqrt(br)*1.7);if(br>avg*1.6&&br>.018)pulse=1;else pulse*=.78;avg=.94*avg+.06*br;beat=pulse;}}finally{try{r.stop();}catch(Exception ignored){}r.release();h.post(()->{if(recorder==r){recorder=null;audioText.setText("Микрофон остановлен");}});}},"PrismAudio").start();}catch(Exception e){audioText.setText("Не удалось запустить микрофон");}}
+private void stopAudio(){++audioGeneration;AudioRecord r=recorder;recorder=null;if(r!=null)try{r.stop();}catch(Exception ignored){}volume=bass=beat=0;if(audioText!=null)audioText.setText("Микрофон выключен");}
+@Override protected void onResume(){super.onResume();foreground=true;h.removeCallbacks(tick);h.post(tick);if(nativeEffect==0&&nativeMic==0&&mode>=21&&mode<=24&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)startAudio();}
+@Override protected void onPause(){foreground=false;h.removeCallbacks(tick);stopAudio();super.onPause();}
+@Override protected void onDestroy(){stopScan();disconnect("Отключено");super.onDestroy();}
+}
