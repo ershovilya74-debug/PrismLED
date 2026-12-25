@@ -1,5 +1,7 @@
 package com.prismled.control;
 import android.Manifest;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.*;
 import android.bluetooth.*;
 import android.bluetooth.le.*;
@@ -151,7 +153,10 @@ Button find=button("Найти гирлянду",()->{hideWelcome();requestScan(
 overlay.addView(box,new FrameLayout.LayoutParams(-1,-1));
 addContentView(overlay,new ViewGroup.LayoutParams(-1,-1));
 welcome=overlay;
-icon.animate().scaleX(1.2f).scaleY(1.2f).setDuration(700).setRepeatCount(android.view.animation.Animation.INFINITE).setRepeatMode(android.view.animation.Animation.REVERSE).start();
+ObjectAnimator sx=ObjectAnimator.ofFloat(icon,"scaleX",1f,1.2f).setDuration(700);
+sx.setRepeatCount(ValueAnimator.INFINITE);sx.setRepeatMode(ValueAnimator.REVERSE);sx.start();
+ObjectAnimator sy=ObjectAnimator.ofFloat(icon,"scaleY",1f,1.2f).setDuration(700);
+sy.setRepeatCount(ValueAnimator.INFINITE);sy.setRepeatMode(ValueAnimator.REVERSE);sy.start();
 }
 private void hideWelcome(){
 if(welcome==null)return;
